@@ -32,10 +32,8 @@ async def send_poll():
         chat_id=CHAT_ID,
         question=f"Next weekend? {sat}-{sun} (GMT+8)",
         options=[
-            "Sat Afternoon (UK Morning)",
-            "Sat Evening (UK Afternoon)",
-            "Sun Afternoon (UK Morning)",
-            "Sun Evening (UK Afternoon)",
+            "Sat Afternoon (UK Morning) (NZ Evening)",
+            "Sun Afternoon (UK Morning) (NZ Evening)",
             "Try again next week sucka",
         ],
         is_anonymous=False,
@@ -59,6 +57,7 @@ async def check_poll():
     
     # Identify the specific options
     # We assume "Try again next week sucka" is the last option
+    print(poll.options, poll.options[-1].text, poll.options[-1].voter_count)
     fail_option = poll.options[-1] 
     unanimous_options = [o.text for o in poll.options[:-1] if o.voter_count == 4]
 
@@ -67,20 +66,28 @@ async def check_poll():
 
     # --- LOGIC FLOW ---
 
-    # 1. Check for "Try again next week" (Message B)
+    # Check for "Try again next week" (Message B)
     if fail_option.voter_count >= 1:
         await bot.send_message(CHAT_ID, "Try again next week suckas")
         await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
         return
 
-    # 2. Check for Unanimous Winners (Message A)
+    # Check for Unanimous Winners (Message A)
     if unanimous_options:
         categories = " or ".join(unanimous_options)
         await bot.send_message(CHAT_ID, f"We on baby. {categories}. ")
         await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
         return
 
-    # 3. Thursday Deadline (Message C)
+    if total_voters == 4:
+        await bot.send_message(
+            CHAT_ID,
+            "Everybody voted, but nobody agreed. Tough luck suckas."
+        )
+        await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
+        return
+
+    # Thursday Deadline (Message C)
     if is_thursday:
         # Note: We do NOT unpin here, so it keeps checking Fri/Sat
         await bot.send_message(CHAT_ID, "Somebody needs to vote soon or we gonna have trouble.")
