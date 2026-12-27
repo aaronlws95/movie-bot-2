@@ -10,6 +10,8 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from oauth2client.service_account import ServiceAccountCredentials
 
+import next_title
+
 
 # Environment
 load_dotenv()
@@ -49,7 +51,9 @@ class Shelton(commands.Cog):
         for x in user_info:
             self.user_name_map[x[1]] = x[0]
 
-        self.load_next_discussion()
+        self.current_title = None
+        self.current_type = None
+        self.current_chooser = None
 
         scope = ["https://spreadsheets.google.com/feeds",
                 "https://www.googleapis.com/auth/spreadsheets",
@@ -104,11 +108,6 @@ class Shelton(commands.Cog):
             self.state = self.State.INITIAL_SCORE
         elif self.mode == "final":
             self.state = self.State.FINAL_SCORE
-
-
-    def load_next_discussion(self):
-        with open("data/next_discussion_info.csv", "r") as f:
-            self.current_title, self.current_type, self.current_chooser = list(csv.reader(f))[0][:3]
 
 
     def is_scoring(self):
@@ -175,9 +174,9 @@ class Shelton(commands.Cog):
 
 
     def append_once(self, key, tab, row):
-        """Adds a row to the Sheet, unless that was done before a restart. Returns True if it added it."""
+        """Adds a row to the Sheet, unless that was done before a restart."""
         if key in self.logged:
-            return False
+            return
         self.sheet.values_append(
             tab,
             params={'valueInputOption': 'USER_ENTERED'},
@@ -185,22 +184,16 @@ class Shelton(commands.Cog):
         )
         self.logged.append(key)
         self.save_state()
-        return True
 
 
     def log_final_scores(self):
         discussion = [self.current_title, self.current_type, self.current_date, self.current_chooser]
-        if self.append_once("discussion", "Discussions", discussion):
-            with open("data/Discussions.csv", "a") as f:
-                f.write(f"\"{self.current_title}\",{self.current_type},{self.current_date},{self.current_chooser}" + "\n")
+        self.append_once("discussion", "Discussions", discussion)
 
         # Each person's tab is: title, initial score, final score
         for name in self.participants:
-            user = self.user_name_map[name]
             row = [self.current_title, self.initial_scores.get(name, ""), self.scores[name]]
-            if self.append_once(f"score:{name}", user, row):
-                with open(f"data/user_scores/{user}.csv", "a") as f:
-                    f.write(f"\"{self.current_title}\",{self.scores[name]:.2f}" + "\n")
+            self.append_once(f"score:{name}", self.user_name_map[name], row)
 
         # Anyone who left before the final scores still keeps their initial one
         for name, score in self.initial_scores.items():
@@ -261,9 +254,20 @@ class Shelton(commands.Cog):
                 await self.channels["bot-info"].send(f"Add {', '.join(unknown)} to user_info.csv first")
                 return
 
+        # A new discussion takes its title from the sheet
+        is_new = mode == "initial" or self.mode != "discussing"
+        if is_new:
+            upcoming = next_title.read(self.sheet)
+            if not upcoming:
+                await self.channels["bot-info"].send("I don't know what we are discussing. Use !next first")
+                return
+            if next_title.is_discussed(self.sheet, upcoming[0]):
+                await self.channels["bot-info"].send(f"We already did {upcoming[0]}. Use !next to pick a new one")
+                return
+
         # Initialize. Do this before asking anyone, so a fast reply isn't missed
-        if mode == "initial" or self.mode != "discussing":
-            self.load_next_discussion()
+        if is_new:
+            self.current_title, self.current_type, self.current_chooser = upcoming
             self.initial_scores = {}
             self.current_date = datetime.today().strftime("%d/%m/%Y")
         self.mode = mode
@@ -313,10 +317,20 @@ class Shelton(commands.Cog):
         if len(args) != 3:
             await self.channels["bot-info"].send("It is !next \"<title>\" <type> <chooser>")
             return
-        with open("data/next_discussion_info.csv", "w", newline="") as f:
-            csv.writer(f).writerow(args)
+        title, media_type, chooser = args
 
-        await self.channels["bot-info"].send(f"Yooo, we {args[1]}ing {args[0]} next")
+        try:
+            if next_title.is_discussed(self.sheet, title):
+                await self.channels["bot-info"].send(
+                    f"{title} is already in the sheet. If we are doing it again, give it a different title")
+                return
+            next_title.write(self.sheet, title, media_type, chooser)
+        except Exception as e:
+            print(f"Could not save the next title: {e!r}")
+            await self.channels["bot-info"].send("I couldn't save that to the sheet. Try again")
+            return
+
+        await self.channels["bot-info"].send(f"Yooo, we {media_type}ing {title} next")
         if self.mode:
             await self.channels["bot-info"].send(f"Still on {self.current_title} until the final scores are in")
 

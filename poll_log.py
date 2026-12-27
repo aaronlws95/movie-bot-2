@@ -16,6 +16,15 @@ FAILED = "Failed"
 NO_RESULT = "No result"
 
 
+def open_sheet():
+    """Returns None if the Google settings are missing, so the poll can run without the Sheet."""
+    credentials = os.getenv("GOOGLE_CREDENTIALS_JSON")
+    sheet_id = os.getenv("GOOGLESHEET_ID")
+    if not credentials or not sheet_id:
+        return None
+    return gspread.service_account_from_dict(json.loads(credentials)).open_by_key(sheet_id)
+
+
 class PollLog:
     def __init__(self, worksheet):
         self.worksheet = worksheet
@@ -26,14 +35,7 @@ class PollLog:
             self.rows = [HEADER]
 
     @classmethod
-    def from_env(cls):
-        """Returns None if the Google settings are missing, so the poll can run without the log."""
-        credentials = os.getenv("GOOGLE_CREDENTIALS_JSON")
-        sheet_id = os.getenv("GOOGLESHEET_ID")
-        if not credentials or not sheet_id:
-            return None
-
-        sheet = gspread.service_account_from_dict(json.loads(credentials)).open_by_key(sheet_id)
+    def open(cls, sheet):
         try:
             worksheet = sheet.worksheet(TAB_NAME)
         except gspread.WorksheetNotFound:

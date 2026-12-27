@@ -7,7 +7,8 @@ import pytz
 import asyncio
 import argparse
 
-from poll_log import PollLog, FAILED
+import next_title
+from poll_log import PollLog, FAILED, open_sheet
 
 # Environment
 load_dotenv()
@@ -35,6 +36,22 @@ def get_weekend(now):
     """The Saturday and Sunday of the week that `now` falls in."""
     saturday = now + timedelta(days=(5 - now.weekday()) % 7)
     return saturday, saturday + timedelta(days=1)
+
+
+def get_question(saturday, sunday, title=None):
+    dates = f"{saturday.strftime('%b %d')}-{sunday.strftime('%d')} (GMT+8)"
+    if not title:
+        return f"Next weekend? {dates}"
+    # Telegram allows 300 characters
+    return f"{title[:200]} next weekend? {dates}"
+
+
+def get_next_title(sheet):
+    """What we are discussing next, or None if nobody has picked anything new."""
+    upcoming = next_title.read(sheet)
+    if not upcoming or next_title.is_discussed(sheet, upcoming[0]):
+        return None
+    return upcoming[0]
 
 
 class PollRunner:
@@ -78,14 +95,14 @@ class PollRunner:
         if self.log:
             self.write_log(self.log.ensure_poll, message.poll.id, saturday.strftime("%d/%m/%Y"))
 
-    async def send_poll(self):
+    async def send_poll(self, title=None):
         # Clear out every earlier poll, so an undecided one can't come back later
         await self.get_poll_message(max_age=timedelta(0))
 
         saturday, sunday = get_weekend(self.now)
         message = await self.bot.send_poll(
             chat_id=CHAT_ID,
-            question=f"Next weekend? {saturday.strftime('%b %d')}-{sunday.strftime('%d')} (GMT+8)",
+            question=get_question(saturday, sunday, title),
             options=OPTIONS,
             is_anonymous=False,
             allows_multiple_answers=True
@@ -154,9 +171,13 @@ class PollRunner:
 
 
 async def main(args):
-    log, log_failed = None, False
+    log, title, log_failed = None, None, False
     try:
-        log = PollLog.from_env()
+        sheet = open_sheet()
+        if sheet:
+            log = PollLog.open(sheet)
+            if args.send_poll:
+                title = get_next_title(sheet)
     except Exception as e:
         print(f"Could not open the Sheet: {e!r}")
         log_failed = True
@@ -164,7 +185,7 @@ async def main(args):
     async with Bot(token=TOKEN) as bot:
         runner = PollRunner(bot, log)
         if args.send_poll:
-            await runner.send_poll()
+            await runner.send_poll(title)
         elif args.collect_votes:
             await runner.collect_votes()
         elif args.check_poll:
