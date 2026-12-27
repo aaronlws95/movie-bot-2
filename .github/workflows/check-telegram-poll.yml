@@ -8,6 +8,10 @@ on:
 
   workflow_dispatch:
 
+# Never run two poll jobs at once, so they can't overwrite each other's Sheet changes
+concurrency:
+  group: telegram-poll
+
 jobs:
   check-poll:
     runs-on: ubuntu-latest
@@ -23,11 +27,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install python-telegram-bot python-dotenv pytz
+          pip install python-telegram-bot python-dotenv pytz gspread
 
       - name: Run Telegram check script
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           MOVIE_TELEGRAM_ID: ${{ secrets.MOVIE_TELEGRAM_ID }}
+          GOOGLESHEET_ID: ${{ secrets.GOOGLESHEET_ID }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
         run: |
           python run_telegram_poll.py --check_poll

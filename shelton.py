@@ -1,5 +1,6 @@
 import os
 import csv
+import json
 from datetime import datetime
 from enum import Enum
 
@@ -16,12 +17,16 @@ CREDENTIALS = os.getenv('GOOGLE_CREDENTIALS')
 SHEET_ID = os.getenv('GOOGLESHEET_ID')
 GUILD = os.getenv("DISCORD_GUILD")
 
+# The current discussion is kept here, so a restart doesn't lose its title or anyone's score
+STATE_FILE = "data/scoring_state.json"
+
 
 class Shelton(commands.Cog):
     class State(Enum):
         IDLE = 1
         INITIAL_SCORE = 2
         FINAL_SCORE = 3
+        PUBLISHING = 4
 
     def __init__(self, bot):
         self.bot = bot
@@ -32,8 +37,10 @@ class Shelton(commands.Cog):
         self.participants = []
         self.remaining = []
         self.scores = {}
+        self.logged = []
         self.state = self.State.IDLE
-        self.current_date = datetime.today().strftime("%d/%m/%Y")
+        self.mode = None
+        self.current_date = None
 
         with open("data/user_info.csv", "r") as f:
             user_info = list(csv.reader(f))
@@ -41,11 +48,7 @@ class Shelton(commands.Cog):
         for x in user_info:
             self.user_name_map[x[1]] = x[0]
 
-        with open(f"data/next_discussion_info.csv", "r") as f:
-            next_discussion_info = list(csv.reader(f))[0]
-        self.current_title = next_discussion_info[0]
-        self.current_type = next_discussion_info[1]
-        self.current_chooser = next_discussion_info[2]
+        self.load_next_discussion()
 
         scope = ["https://spreadsheets.google.com/feeds",
                 "https://www.googleapis.com/auth/spreadsheets",
@@ -56,24 +59,74 @@ class Shelton(commands.Cog):
         client = gspread.authorize(credentials)
         self.sheet = client.open_by_key(SHEET_ID)
 
+        self.load_state()
+
+
+    def save_state(self):
+        """Saves the current discussion. participants and remaining hold Discord names.
+
+        mode is "initial" or "final" while scoring, and "discussing" in between.
+        """
+        # Write to a second file first, so a crash can't leave half a file behind
+        with open(STATE_FILE + ".tmp", "w") as f:
+            json.dump({
+                "mode": self.mode,
+                "title": self.current_title,
+                "type": self.current_type,
+                "chooser": self.current_chooser,
+                "date": self.current_date,
+                "participants": self.participants,
+                "remaining": self.remaining,
+                "scores": self.scores,
+                "logged": self.logged,
+            }, f)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+
+    def load_state(self):
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE, "r") as f:
+            saved = json.load(f)
+        self.mode = saved["mode"]
+        self.current_title = saved["title"]
+        self.current_type = saved["type"]
+        self.current_chooser = saved["chooser"]
+        self.current_date = saved["date"]
+        self.participants = saved["participants"]
+        self.remaining = saved["remaining"]
+        self.scores = saved["scores"]
+        self.logged = saved["logged"]
+        if self.mode == "initial":
+            self.state = self.State.INITIAL_SCORE
+        elif self.mode == "final":
+            self.state = self.State.FINAL_SCORE
+
+
+    def load_next_discussion(self):
+        with open("data/next_discussion_info.csv", "r") as f:
+            self.current_title, self.current_type, self.current_chooser = list(csv.reader(f))[0][:3]
+
 
     def is_scoring(self):
         return self.state == self.State.INITIAL_SCORE or self.state == self.State.FINAL_SCORE
 
 
-    async def populate_participants(self, names=[]):
+    async def find_members(self, names):
         if not names:
-            self.participants = self.channels["general_voice"].members
-            if not self.participants:
+            members = list(self.channels["general_voice"].members)
+            if not members:
                 await self.channels["bot-info"].send(f"No one is in the voice channel")
-        else:
-            for name in names:
-                member = discord.utils.get(self.channels["bot-info"].members, name=name)
-                if member:
-                    self.participants.append(member)
-                else:
-                    await self.channels["bot-info"].send(f"Who the heck is {name}")
-        return
+            return members
+
+        members = []
+        for name in names:
+            member = discord.utils.get(self.channels["bot-info"].members, name=name)
+            if not member:
+                await self.channels["bot-info"].send(f"Who the heck is {name}")
+            elif member not in members:
+                members.append(member)
+        return members
 
 
     @commands.Cog.listener()
@@ -84,6 +137,15 @@ class Shelton(commands.Cog):
         self.channels["general_voice"] = discord.utils.get(self.guild.voice_channels, name="General")
 
         await self.channels["bot-info"].send("I'm back baby")
+
+        # Pick up any scoring that was interrupted by a restart
+        if self.is_scoring():
+            if self.remaining:
+                await self.channels["bot-info"].send(
+                    f"Still need a {self.mode} score for {self.current_title} from: {', '.join(self.remaining)}. "
+                    "If you sent it while I was away, send it again")
+            else:
+                await self.publish_scores()
 
 
     @commands.Cog.listener()
@@ -99,55 +161,111 @@ class Shelton(commands.Cog):
                     if score < 0 or score > 10:
                         await message.channel.send("Between 0 and 10 please")
                         return
-                    if message.author.name in self.remaining:
-                        self.remaining.remove(message.author.name)
-                        self.scores[message.author.name] = score
+                    if message.author.name not in self.remaining:
+                        return
+                    self.remaining.remove(message.author.name)
+                    self.scores[message.author.name] = score
+                    self.save_state()
 
                     if not self.remaining:
-                        if self.state == self.State.INITIAL_SCORE:
-                            await self.channels["bot-info"].send("Initial scoring has finished")
-                        if self.state == self.State.FINAL_SCORE:
-                            await self.channels["bot-info"].send("Final scoring has finished")
-                            self.sheet.values_append(
-                                "Discussions",
-                                params={'valueInputOption': 'USER_ENTERED'},
-                                body={'values': [[self.current_title, self.current_type, self.current_date, self.current_chooser]]}
-                            )
-                            with open("data/Discussions.csv", "a") as f:
-                                f.write(f"\"{self.current_title}\",{self.current_type},{self.current_date},{self.current_chooser}" + "\n")
-                            for p in self.participants:
-                                self.sheet.values_append(
-                                    self.user_name_map[p.name],
-                                    params={'valueInputOption': 'USER_ENTERED'},
-                                    body={'values': [[self.current_title, self.scores[p.name]]]}
-                                )
-                                with open(f"data/user_scores/{self.user_name_map[p.name]}.csv", "a") as f:
-                                    f.write(f"\"{self.current_title}\",{self.scores[p.name]:.2f}" + "\n")
+                        await self.publish_scores()
 
-                        for k,v in self.scores.items():
-                            await self.channels["scores"].send("**{}**: {:.2f}".format(k, v))
-                        self.state = self.State.IDLE
-                        self.scores = {}
+
+    def log_once(self, key, tab, row, path, line):
+        """Adds a row to the Sheet and its local copy, unless that was done before a restart."""
+        if key in self.logged:
+            return
+        self.sheet.values_append(
+            tab,
+            params={'valueInputOption': 'USER_ENTERED'},
+            body={'values': [row]}
+        )
+        self.logged.append(key)
+        self.save_state()
+        with open(path, "a") as f:
+            f.write(line + "\n")
+
+
+    def log_final_scores(self):
+        self.log_once(
+            "discussion",
+            "Discussions",
+            [self.current_title, self.current_type, self.current_date, self.current_chooser],
+            "data/Discussions.csv",
+            f"\"{self.current_title}\",{self.current_type},{self.current_date},{self.current_chooser}"
+        )
+        for name in self.participants:
+            user = self.user_name_map[name]
+            self.log_once(
+                f"score:{name}",
+                user,
+                [self.current_title, self.scores[name]],
+                f"data/user_scores/{user}.csv",
+                f"\"{self.current_title}\",{self.scores[name]:.2f}"
+            )
+
+
+    async def publish_scores(self):
+        # Change state before anything else, so another message can't publish the scores twice
+        self.state = self.State.PUBLISHING
+
+        if self.mode == "final":
+            try:
+                self.log_final_scores()
+            except Exception as e:
+                print(f"Could not log the final scores: {e!r}")
+                await self.channels["bot-info"].send(
+                    "I couldn't save the scores to the sheet. I still have them, so restart me and I'll try again")
+                return
+
+        await self.channels["bot-info"].send(f"{self.mode.capitalize()} scoring has finished")
+        for k,v in self.scores.items():
+            await self.channels["scores"].send("**{}**: {:.2f}".format(k, v))
+
+        self.participants = []
+        self.scores = {}
+        self.logged = []
+        if self.mode == "initial":
+            # Hold on to this title until its final scores are in
+            self.mode = "discussing"
+            self.save_state()
+        else:
+            self.mode = None
+            os.remove(STATE_FILE)
+        self.state = self.State.IDLE
 
 
     async def initialize_scoring(self, args, mode="initial"):
         assert mode in ["initial", "final"], "Scoring mode can only be \"initial\| or \"final\""
 
-        if self.is_scoring():
+        if self.state != self.State.IDLE:
             await self.channels["bot-info"].send("Can you not see that I am already scoring!")
             return
 
         # Find participants
-        await self.populate_participants(list(args))
-        if not self.participants:
+        members = await self.find_members(list(args))
+        if not members:
             await self.channels["bot-info"].send("I can not find anyone")
             return
 
-        # Initialize
-        if mode == "initial":
-            self.state = self.State.INITIAL_SCORE
-        elif mode == "final":
-            self.state = self.State.FINAL_SCORE
+        # Everyone needs a tab in the sheet for their final score
+        if mode == "final":
+            unknown = [m.name for m in members if m.name not in self.user_name_map]
+            if unknown:
+                await self.channels["bot-info"].send(f"Add {', '.join(unknown)} to user_info.csv first")
+                return
+
+        # Initialize. Do this before asking anyone, so a fast reply isn't missed
+        if mode == "initial" or self.mode != "discussing":
+            self.load_next_discussion()
+            self.current_date = datetime.today().strftime("%d/%m/%Y")
+        self.mode = mode
+        self.participants = [m.name for m in members]
+        self.remaining = list(self.participants)
+        self.scores = {}
+        self.logged = []
+        self.state = self.State.INITIAL_SCORE if mode == "initial" else self.State.FINAL_SCORE
+        self.save_state()
 
         if mode == "initial":
             await self.channels["bot-info"].send("wait "*20, tts=True)
@@ -158,12 +276,10 @@ class Shelton(commands.Cog):
 
         await self.channels["scores"].send(f"**{mode.capitalize()}**")
 
-        for p in self.participants:
+        for p in members:
             channel = await p.create_dm()
             await channel.send(f"What is your {mode} score?")
         await self.channels["bot-info"].send("Waiting for everyone to give a score")
-
-        self.remaining = [p.name for p in self.participants]
 
 
     @commands.command(name="initial-score",
@@ -190,10 +306,12 @@ class Shelton(commands.Cog):
         if len(args) != 3:
             await self.channels["bot-info"].send("It is !next \"<title>\" <type> <chooser>")
             return
-        with open("data/next_discussion_info.csv", "w") as f:
-            f.write(f"\"{args[0]}\",{args[1]},{args[2]}")
+        with open("data/next_discussion_info.csv", "w", newline="") as f:
+            csv.writer(f).writerow(args)
 
         await self.channels["bot-info"].send(f"Yooo, we {args[1]}ing {args[0]} next")
+        if self.mode:
+            await self.channels["bot-info"].send(f"Still on {self.current_title} until the final scores are in")
 
 
     @commands.command(name="shutdown",

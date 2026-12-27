@@ -1,0 +1,38 @@
+name: Collect Telegram Poll Votes
+
+on:
+  schedule:
+    # Every 6 hours, because Telegram only keeps who voted for what for 24 hours
+    - cron: '30 */6 * * *'
+
+  workflow_dispatch:
+
+# Never run two poll jobs at once, so they can't overwrite each other's Sheet changes
+concurrency:
+  group: telegram-poll
+
+jobs:
+  collect-votes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install python-telegram-bot python-dotenv pytz gspread
+
+      - name: Save votes to the Sheet
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MOVIE_TELEGRAM_ID: ${{ secrets.MOVIE_TELEGRAM_ID }}
+          GOOGLESHEET_ID: ${{ secrets.GOOGLESHEET_ID }}
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          python run_telegram_poll.py --collect_votes

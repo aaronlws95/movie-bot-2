@@ -1,0 +1,98 @@
+"""Keeps the "Weekly Polls" tab of the Google Sheet: one row per weekly poll."""
+import json
+import os
+
+import gspread
+
+TAB_NAME = "Weekly Polls"
+HEADER = ["Weekend", "Saturday", "Sunday", "Try again", "Result", "Failed weeks in a row", "Poll ID"]
+LAST_COLUMN = "G"
+
+WEEKEND, FIRST_OPTION, RESULT, STREAK, POLL_ID = 0, 1, 4, 5, 6
+OPTION_COUNT = 3
+
+OPEN = "Open"
+FAILED = "Failed"
+NO_RESULT = "No result"
+
+
+class PollLog:
+    def __init__(self, worksheet):
+        self.worksheet = worksheet
+        self.rows = worksheet.get_all_values()
+        if not self.rows:
+            worksheet.append_row(HEADER)
+            self.rows = [HEADER]
+
+    @classmethod
+    def from_env(cls):
+        """Returns None if the Google settings are missing, so the poll can run without the log."""
+        credentials = os.getenv("GOOGLE_CREDENTIALS_JSON")
+        sheet_id = os.getenv("GOOGLESHEET_ID")
+        if not credentials or not sheet_id:
+            return None
+
+        sheet = gspread.service_account_from_dict(json.loads(credentials)).open_by_key(sheet_id)
+        try:
+            worksheet = sheet.worksheet(TAB_NAME)
+        except gspread.WorksheetNotFound:
+            worksheet = sheet.add_worksheet(title=TAB_NAME, rows=200, cols=len(HEADER))
+        return cls(worksheet)
+
+    def _find(self, poll_id):
+        for i, row in enumerate(self.rows[1:], start=1):
+            if row[POLL_ID] == str(poll_id):
+                return i
+        return None
+
+    def _save(self, i):
+        # Sheet rows count from 1
+        self.worksheet.update(values=[self.rows[i]], range_name=f"A{i + 1}:{LAST_COLUMN}{i + 1}")
+
+    def ensure_poll(self, poll_id, weekend):
+        """Adds a row for this poll if there isn't one, and closes any older row left open."""
+        if self._find(poll_id) is not None:
+            return
+        for i, row in enumerate(self.rows[1:], start=1):
+            if row[RESULT] == OPEN:
+                row[RESULT] = NO_RESULT
+                self._save(i)
+        row = [weekend, "", "", "", OPEN, "", str(poll_id)]
+        self.worksheet.append_row(row)
+        self.rows.append(row)
+
+    def record_votes(self, answers):
+        """answers: (poll_id, voter name, chosen option numbers), oldest first."""
+        changed = set()
+        for poll_id, name, option_ids in answers:
+            i = self._find(poll_id)
+            if i is None:
+                continue
+            name = name.replace(",", " ")
+            for option in range(OPTION_COUNT):
+                column = FIRST_OPTION + option
+                names = [n for n in self.rows[i][column].split(", ") if n and n != name]
+                if option in option_ids:
+                    names.append(name)
+                self.rows[i][column] = ", ".join(names)
+            changed.add(i)
+        for i in sorted(changed):
+            self._save(i)
+
+    def failed_streak(self):
+        """Failed weeks since the last call. Weeks with no result are ignored."""
+        streak = 0
+        for row in reversed(self.rows[1:]):
+            if row[RESULT] == FAILED:
+                streak += 1
+            elif row[RESULT] not in (OPEN, NO_RESULT):
+                break
+        return streak
+
+    def record_result(self, poll_id, result):
+        i = self._find(poll_id)
+        self.rows[i][RESULT] = result
+        streak = self.failed_streak()
+        self.rows[i][STREAK] = str(streak)
+        self._save(i)
+        return streak

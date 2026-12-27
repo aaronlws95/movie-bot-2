@@ -1,112 +1,186 @@
 from telegram import Bot
 from dotenv import load_dotenv
 import os
+import sys
 from datetime import datetime, timedelta
 import pytz
 import asyncio
 import argparse
 
+from poll_log import PollLog, FAILED
+
 # Environment
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-MOVIE_CHAT_ID = os.getenv("MOVIE_TELEGRAM_ID")
+CHAT_ID = os.getenv("MOVIE_TELEGRAM_ID")
 
-CHAT_ID = MOVIE_CHAT_ID
+TIMEZONE = pytz.timezone("Asia/Singapore")
 
-bot = Bot(token=TOKEN)
+# How many of us there are, and how many we need for a call
+GROUP_SIZE = 4
+QUORUM = 3
 
-def get_next_weekend():
-    now = datetime.now(pytz.timezone("Asia/Singapore"))
+# A poll goes out every Monday, so anything older than this is from a previous week
+MAX_POLL_AGE = timedelta(days=6)
 
-    # find next Saturday
-    days_until_sat = (5 - now.weekday()) % 7
-    saturday = now + timedelta(days=days_until_sat)
+# "Try again next week sucka" must stay last. The order matches the columns in poll_log.py
+OPTIONS = [
+    "Sat Afternoon (UK Morning) (NZ Evening)",
+    "Sun Afternoon (UK Morning) (NZ Evening)",
+    "Try again next week sucka",
+]
 
-    sunday = saturday + timedelta(days=1)
 
-    return saturday.strftime("%b %d"), sunday.strftime("%d")
+def get_weekend(now):
+    """The Saturday and Sunday of the week that `now` falls in."""
+    saturday = now + timedelta(days=(5 - now.weekday()) % 7)
+    return saturday, saturday + timedelta(days=1)
 
-async def send_poll():
-    sat, sun = get_next_weekend()
-    message = await bot.send_poll(
-        chat_id=CHAT_ID,
-        question=f"Next weekend? {sat}-{sun} (GMT+8)",
-        options=[
-            "Sat Afternoon (UK Morning) (NZ Evening)",
-            "Sun Afternoon (UK Morning) (NZ Evening)",
-            "Try again next week sucka",
-        ],
-        is_anonymous=False,
-        allows_multiple_answers=True
-    )
-    # Pin it so Thursday's script can find it easily
-    await bot.pin_chat_message(chat_id=CHAT_ID, message_id=message.message_id)
-    print(f"Poll sent and pinned: {message.message_id}")
 
-async def check_poll():
-    # 1. Find the pinned message
-    chat = await bot.get_chat(CHAT_ID)
-    
-    # If no pinned message, it means we already finished for the week
-    if not chat.pinned_message or not chat.pinned_message.poll:
-        print("No active poll to check. Skipping.")
-        return
+class PollRunner:
+    def __init__(self, bot, log=None, now=None):
+        self.bot = bot
+        self.log = log
+        self.now = now or datetime.now(TIMEZONE)
+        self.log_failed = False
 
-    poll = chat.pinned_message.poll
-    total_voters = poll.total_voter_count
-    
-    # Identify the specific options
-    # We assume "Try again next week sucka" is the last option
-    print(poll.options, poll.options[-1].text, poll.options[-1].voter_count)
-    fail_option = poll.options[-1] 
-    unanimous_options = [o.text for o in poll.options[:-1] if o.voter_count == 4]
+    def write_log(self, action, *args):
+        """Updates the Sheet. A Sheet problem must not stop the group getting its messages."""
+        if self.log is None:
+            return None
+        try:
+            return action(*args)
+        except Exception as e:
+            print(f"Could not update the Sheet: {e!r}")
+            self.log_failed = True
+            return None
 
-    now = datetime.now(pytz.timezone("Asia/Singapore"))
-    is_thursday = now.weekday() == 3  # 0=Mon, 3=Thu
+    async def get_poll_message(self, max_age=MAX_POLL_AGE):
+        """Returns this week's pinned poll, unpinning older ones that were left behind."""
+        me = await self.bot.get_me()
+        previous_id = None
+        while True:
+            message = (await self.bot.get_chat(CHAT_ID)).pinned_message
+            if not message or not message.poll or not message.from_user or message.from_user.id != me.id:
+                return None
+            if self.now - message.date <= max_age:
+                return message
+            if message.message_id == previous_id:
+                raise RuntimeError("Could not unpin an old poll")
+            previous_id = message.message_id
+            await self.unpin(message)
 
-    # --- LOGIC FLOW ---
+    async def unpin(self, message):
+        await self.bot.unpin_chat_message(chat_id=CHAT_ID, message_id=message.message_id)
 
-    # Check for "Try again next week" (Message B)
-    if fail_option.voter_count >= 1:
-        await bot.send_message(CHAT_ID, "Try again next week suckas")
-        await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
-        return
+    def log_poll(self, message):
+        saturday, _ = get_weekend(message.date.astimezone(TIMEZONE))
+        if self.log:
+            self.write_log(self.log.ensure_poll, message.poll.id, saturday.strftime("%d/%m/%Y"))
 
-    # Check for Unanimous Winners (Message A)
-    if unanimous_options:
-        categories = " or ".join(unanimous_options)
-        await bot.send_message(CHAT_ID, f"We on baby. {categories}. ")
-        await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
-        return
+    async def send_poll(self):
+        # Clear out every earlier poll, so an undecided one can't come back later
+        await self.get_poll_message(max_age=timedelta(0))
 
-    if total_voters == 4:
-        await bot.send_message(
-            CHAT_ID,
-            "Everybody voted, but nobody agreed. Tough luck suckas."
+        saturday, sunday = get_weekend(self.now)
+        message = await self.bot.send_poll(
+            chat_id=CHAT_ID,
+            question=f"Next weekend? {saturday.strftime('%b %d')}-{sunday.strftime('%d')} (GMT+8)",
+            options=OPTIONS,
+            is_anonymous=False,
+            allows_multiple_answers=True
         )
-        await bot.unpin_chat_message(CHAT_ID, chat.pinned_message.message_id)
-        return
+        # Pin it so the daily check can find it
+        await self.bot.pin_chat_message(chat_id=CHAT_ID, message_id=message.message_id)
+        self.log_poll(message)
+        print(f"Poll sent and pinned: {message.message_id}")
 
-    # Thursday Deadline (Message C)
-    if is_thursday:
-        # Note: We do NOT unpin here, so it keeps checking Fri/Sat
-        await bot.send_message(CHAT_ID, "Somebody needs to vote soon or we gonna have trouble.")
-        return
+    async def collect_votes(self):
+        """Saves who voted for what. Telegram only keeps this for 24 hours."""
+        if self.log is None:
+            print("Google Sheet is not set up, so votes are not being logged.")
+            return
 
-    print("Criteria not met, checking again tomorrow.") 
+        message = await self.get_poll_message()
+        if message:
+            self.log_poll(message)
+
+        offset = None
+        while not self.log_failed:
+            # Asking for the next batch tells Telegram it can drop the last one,
+            # so that only happens once the last one is saved
+            updates = await self.bot.get_updates(offset=offset, allowed_updates=["poll_answer"])
+            if not updates:
+                break
+            answers = [
+                (u.poll_answer.poll_id, u.poll_answer.user.first_name, u.poll_answer.option_ids)
+                for u in updates if u.poll_answer and u.poll_answer.user
+            ]
+            self.write_log(self.log.record_votes, answers)
+            offset = updates[-1].update_id + 1
+
+    async def finish(self, message, text, result):
+        streak = None
+        if self.log:
+            streak = self.write_log(self.log.record_result, message.poll.id, result)
+        if result == FAILED and streak and streak > 1:
+            text += f" That's {streak} weeks in a row."
+        await self.bot.send_message(chat_id=CHAT_ID, text=text)
+        await self.unpin(message)
+
+    async def check_poll(self):
+        message = await self.get_poll_message()
+        # If there is no poll, we already finished for the week
+        if not message:
+            print("No active poll to check. Skipping.")
+            return
+
+        poll = message.poll
+        print([(o.text, o.voter_count) for o in poll.options])
+        winners = [o.text for o in poll.options[:-1] if o.voter_count >= QUORUM]
+
+        if winners:
+            slots = " or ".join(winners)
+            await self.finish(message, f"We on baby. {slots}.", f"Call: {slots}")
+        elif poll.total_voter_count >= GROUP_SIZE:
+            await self.finish(message, "Everybody voted, but not enough of us agreed. Tough luck suckas.", FAILED)
+        elif self.now.weekday() >= 4:  # Friday: last check of the week
+            await self.finish(message, "Not enough of us this week. Try again next week suckas.", FAILED)
+        elif self.now.weekday() == 3:  # Thursday
+            await self.bot.send_message(
+                chat_id=CHAT_ID, text="Somebody needs to vote soon or we gonna have trouble.")
+        else:
+            print("Criteria not met, checking again tomorrow.")
+
+
+async def main(args):
+    log, log_failed = None, False
+    try:
+        log = PollLog.from_env()
+    except Exception as e:
+        print(f"Could not open the Sheet: {e!r}")
+        log_failed = True
+
+    async with Bot(token=TOKEN) as bot:
+        runner = PollRunner(bot, log)
+        if args.send_poll:
+            await runner.send_poll()
+        elif args.collect_votes:
+            await runner.collect_votes()
+        elif args.check_poll:
+            await runner.collect_votes()
+            await runner.check_poll()
+
+    # Show the run as failed on GitHub if the Sheet is out of date
+    if log_failed or runner.log_failed:
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Movie Poll Bot Runner")
-    
-    # Using action="store_true" allows you to just use the flag name
-    parser.add_argument("--send_poll", action="store_true", help="Send and pin a new poll")
-    parser.add_argument("--check_poll", action="store_true", help="Check the current pinned poll")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--send_poll", action="store_true", help="Send and pin a new poll")
+    group.add_argument("--check_poll", action="store_true", help="Save votes and check the current pinned poll")
+    group.add_argument("--collect_votes", action="store_true", help="Save who voted for what")
 
-    args = parser.parse_args()
-
-    if args.send_poll:
-        asyncio.run(send_poll())
-    elif args.check_poll:
-        asyncio.run(check_poll())
-    else:
-        parser.print_help()
+    asyncio.run(main(parser.parse_args()))
