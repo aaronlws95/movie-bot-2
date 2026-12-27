@@ -37,6 +37,7 @@ class Shelton(commands.Cog):
         self.participants = []
         self.remaining = []
         self.scores = {}
+        self.initial_scores = {}
         self.logged = []
         self.state = self.State.IDLE
         self.mode = None
@@ -78,6 +79,7 @@ class Shelton(commands.Cog):
                 "participants": self.participants,
                 "remaining": self.remaining,
                 "scores": self.scores,
+                "initial_scores": self.initial_scores,
                 "logged": self.logged,
             }, f)
         os.replace(STATE_FILE + ".tmp", STATE_FILE)
@@ -96,6 +98,7 @@ class Shelton(commands.Cog):
         self.participants = saved["participants"]
         self.remaining = saved["remaining"]
         self.scores = saved["scores"]
+        self.initial_scores = saved.get("initial_scores", {})
         self.logged = saved["logged"]
         if self.mode == "initial":
             self.state = self.State.INITIAL_SCORE
@@ -171,10 +174,10 @@ class Shelton(commands.Cog):
                         await self.publish_scores()
 
 
-    def log_once(self, key, tab, row, path, line):
-        """Adds a row to the Sheet and its local copy, unless that was done before a restart."""
+    def append_once(self, key, tab, row):
+        """Adds a row to the Sheet, unless that was done before a restart. Returns True if it added it."""
         if key in self.logged:
-            return
+            return False
         self.sheet.values_append(
             tab,
             params={'valueInputOption': 'USER_ENTERED'},
@@ -182,27 +185,27 @@ class Shelton(commands.Cog):
         )
         self.logged.append(key)
         self.save_state()
-        with open(path, "a") as f:
-            f.write(line + "\n")
+        return True
 
 
     def log_final_scores(self):
-        self.log_once(
-            "discussion",
-            "Discussions",
-            [self.current_title, self.current_type, self.current_date, self.current_chooser],
-            "data/Discussions.csv",
-            f"\"{self.current_title}\",{self.current_type},{self.current_date},{self.current_chooser}"
-        )
+        discussion = [self.current_title, self.current_type, self.current_date, self.current_chooser]
+        if self.append_once("discussion", "Discussions", discussion):
+            with open("data/Discussions.csv", "a") as f:
+                f.write(f"\"{self.current_title}\",{self.current_type},{self.current_date},{self.current_chooser}" + "\n")
+
+        # Each person's tab is: title, initial score, final score
         for name in self.participants:
             user = self.user_name_map[name]
-            self.log_once(
-                f"score:{name}",
-                user,
-                [self.current_title, self.scores[name]],
-                f"data/user_scores/{user}.csv",
-                f"\"{self.current_title}\",{self.scores[name]:.2f}"
-            )
+            row = [self.current_title, self.initial_scores.get(name, ""), self.scores[name]]
+            if self.append_once(f"score:{name}", user, row):
+                with open(f"data/user_scores/{user}.csv", "a") as f:
+                    f.write(f"\"{self.current_title}\",{self.scores[name]:.2f}" + "\n")
+
+        # Anyone who left before the final scores still keeps their initial one
+        for name, score in self.initial_scores.items():
+            if name not in self.participants and name in self.user_name_map:
+                self.append_once(f"score:{name}", self.user_name_map[name], [self.current_title, score, ""])
 
 
     async def publish_scores(self):
@@ -222,6 +225,8 @@ class Shelton(commands.Cog):
         for k,v in self.scores.items():
             await self.channels["scores"].send("**{}**: {:.2f}".format(k, v))
 
+        if self.mode == "initial":
+            self.initial_scores = self.scores
         self.participants = []
         self.scores = {}
         self.logged = []
@@ -231,6 +236,7 @@ class Shelton(commands.Cog):
             self.save_state()
         else:
             self.mode = None
+            self.initial_scores = {}
             os.remove(STATE_FILE)
         self.state = self.State.IDLE
 
@@ -258,6 +264,7 @@ class Shelton(commands.Cog):
         # Initialize. Do this before asking anyone, so a fast reply isn't missed
         if mode == "initial" or self.mode != "discussing":
             self.load_next_discussion()
+            self.initial_scores = {}
             self.current_date = datetime.today().strftime("%d/%m/%Y")
         self.mode = mode
         self.participants = [m.name for m in members]
