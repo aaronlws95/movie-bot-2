@@ -20,8 +20,9 @@ class PollLog:
     def __init__(self, worksheet):
         self.worksheet = worksheet
         self.rows = worksheet.get_all_values()
-        if not self.rows:
-            worksheet.append_row(HEADER)
+        # gspread returns [[]] for an empty tab
+        if not self.rows or not any(self.rows[0]):
+            worksheet.update(values=[HEADER], range_name=f"A1:{LAST_COLUMN}1")
             self.rows = [HEADER]
 
     @classmethod
