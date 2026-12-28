@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from telegram import Bot
 
 import next_title
+from async_status import CANCELLED, OPEN, PUBLISHED, PUBLISHING, RUNNING, TAB_NAME, TOO_FEW
 from notes_doc import NotesDoc
 from poll_log import PollLog, open_sheet, POLL_ID, RESULT, WEEKEND
 
@@ -26,15 +27,8 @@ FAILED_WEEKS = 3
 QUORUM = 3
 REMINDER_DAY = 2  # Wednesday
 
-TAB_NAME = "Async"
 HEADER = ["Title", "Type", "Chosen by", "Started", "Status", "Last reminder", "Earlier form answers"]
 TITLE, TYPE, CHOOSER, STARTED, STATUS, REMINDED, EARLIER = range(7)
-
-OPEN = "Open"
-TOO_FEW = "Too few answers"
-PUBLISHING = "Publishing"
-PUBLISHED = "Published"
-CANCELLED = "Cancelled"
 
 MEMBERS_TAB = "Members"
 
@@ -100,7 +94,7 @@ class AsyncRound:
 
     # The round in progress is always the last row
     def current(self):
-        if self.rounds and self.rounds[-1][STATUS] in (OPEN, TOO_FEW, PUBLISHING):
+        if self.rounds and self.rounds[-1][STATUS] in RUNNING:
             return self.rounds[-1]
         return None
 
@@ -230,6 +224,21 @@ class AsyncRound:
         await self.say(f"The notes for {title} are in.\n{scores}\n{link}")
         self.save(status=PUBLISHED)
 
+    async def cancel(self):
+        """Drops the round without publishing anything, so the weekly polls can carry on."""
+        current = self.current()
+        if not current:
+            print("There is no async round to cancel.")
+            return
+        if current[STATUS] == PUBLISHING:
+            print("This round is already being published. The next daily run will finish it.")
+            return
+        # Start counting failed weeks again, or the next daily run could go straight back to async.
+        # The date keeps this apart from an earlier cancelled round with the same title
+        self.reset_failed_weeks(f"Async cancelled: {current[TITLE]} ({self.today()})")
+        self.save(status=CANCELLED)
+        print(f"Cancelled the async round for {current[TITLE]}.")
+
     async def add_late_answers(self):
         """People who skipped can still answer for the latest title."""
         if not self.rounds or self.rounds[-1][STATUS] != PUBLISHED:
@@ -260,10 +269,16 @@ async def main(action):
             await bot.send_message(chat_id=os.environ["MOVIE_TELEGRAM_ID"], text=text)
 
         async_round = AsyncRound(sheet, form_answers, NotesDoc.from_env(), say, os.environ["ASYNC_FORM_URL"])
-        await {"check": async_round.check, "start": async_round.start, "publish": async_round.publish}[action]()
+        actions = {
+            "check": async_round.check,
+            "start": async_round.start,
+            "publish": async_round.publish,
+            "cancel": async_round.cancel,
+        }
+        await actions[action]()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Async discussion runner")
-    parser.add_argument("action", choices=["check", "start", "publish"])
+    parser.add_argument("action", choices=["check", "start", "publish", "cancel"])
     asyncio.run(main(parser.parse_args().action))

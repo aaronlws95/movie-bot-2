@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import asyncio
 import argparse
 
+import async_status
 import next_title
 from poll_log import PollLog, FAILED, open_sheet
 
@@ -210,6 +211,9 @@ async def main(args):
         if sheet:
             log = PollLog.open(sheet)
             if args.send_poll:
+                if async_status.is_running(sheet):
+                    print("An async round is running, so there is no poll.")
+                    return
                 title = get_next_title(sheet)
     except Exception as e:
         print(f"Could not open the Sheet: {e!r}")

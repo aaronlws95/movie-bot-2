@@ -10,6 +10,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from oauth2client.service_account import ServiceAccountCredentials
 
+import async_status
 import next_title
 from poll_log import PollLog
 from run_telegram_poll import PollRunner
@@ -329,6 +330,9 @@ class Shelton(commands.Cog):
         """Asks about the next title on Telegram straight away. The poll on Monday is the backup."""
         log, sheet_error = None, None
         try:
+            if async_status.is_running(self.sheet):
+                print("An async round is running, so there is no poll.")
+                return
             log = PollLog.open(self.sheet)
         except Exception as e:
             print(f"Could not open the weekly polls: {e!r}")
