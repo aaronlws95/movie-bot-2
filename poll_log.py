@@ -83,7 +83,7 @@ class PollLog:
             self._save(i)
 
     def failed_streak(self):
-        """Failed weeks since the last call. Weeks with no result are ignored."""
+        """Failed weeks since the last call or async round. Weeks with no result are ignored."""
         streak = 0
         for row in reversed(self.rows[1:]):
             if row[RESULT] == FAILED:
@@ -91,6 +91,14 @@ class PollLog:
             elif row[RESULT] not in (OPEN, NO_RESULT):
                 break
         return streak
+
+    def add_result(self, date, result):
+        """Adds a row that isn't from a poll, for a discussion that resets the failed weeks."""
+        if any(row[RESULT] == result for row in self.rows[1:]):
+            return
+        row = [date, "", "", "", result, "0", ""]
+        self.worksheet.append_row(row)
+        self.rows.append(row)
 
     def record_result(self, poll_id, result):
         i = self._find(poll_id)

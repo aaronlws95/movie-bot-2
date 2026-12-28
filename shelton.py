@@ -187,7 +187,7 @@ class Shelton(commands.Cog):
 
 
     def log_final_scores(self):
-        discussion = [self.current_title, self.current_type, self.current_date, self.current_chooser]
+        discussion = [self.current_title, self.current_type, self.current_date, self.current_chooser, "Call"]
         self.append_once("discussion", "Discussions", discussion)
 
         # Each person's tab is: title, initial score, final score
