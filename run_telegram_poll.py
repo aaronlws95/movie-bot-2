@@ -67,6 +67,7 @@ class PollRunner:
         self.log = log
         self.now = now or datetime.now(TIMEZONE)
         self.log_failed = False
+        self.log_error = None
 
     def write_log(self, action, *args):
         """Updates the Sheet. A Sheet problem must not stop the group getting its messages."""
@@ -77,6 +78,7 @@ class PollRunner:
         except Exception as e:
             print(f"Could not update the Sheet: {e!r}")
             self.log_failed = True
+            self.log_error = e
             return None
 
     async def get_poll_message(self, clear=False):

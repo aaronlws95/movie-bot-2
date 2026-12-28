@@ -27,6 +27,18 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 STATE_FILE = "data/scoring_state.json"
 
 
+def describe(error):
+    """A short reason for people to read. The full error is printed in the terminal."""
+    if isinstance(error, gspread.exceptions.APIError) and error.args and isinstance(error.args[0], dict):
+        text = error.args[0].get("message", "")
+    elif isinstance(error, RuntimeError):
+        text = str(error)
+    else:
+        # Other errors can have links to the sheet in them
+        text = type(error).__name__
+    return text.strip().rstrip(".") or type(error).__name__
+
+
 class Shelton(commands.Cog):
     class State(Enum):
         IDLE = 1
@@ -315,20 +327,34 @@ class Shelton(commands.Cog):
 
     async def post_poll(self, title):
         """Asks about the next title on Telegram straight away. The poll on Monday is the backup."""
+        log, sheet_error = None, None
         try:
-            runner = PollRunner(TelegramApi(TELEGRAM_TOKEN), PollLog.open(self.sheet))
+            log = PollLog.open(self.sheet)
+        except Exception as e:
+            print(f"Could not open the weekly polls: {e!r}")
+            sheet_error = e
+
+        runner = PollRunner(TelegramApi(TELEGRAM_TOKEN), log)
+        try:
             is_new = await runner.send_poll(title)
         except Exception as e:
             print(f"Could not post the poll: {e!r}")
             await self.channels["bot-info"].send(
-                "Something went wrong with the Telegram poll. Use !next again, or wait for the one on Monday")
+                f"{title} is saved, but the Telegram poll didn't work: {describe(e)}. Check Telegram, and if "
+                "there's no new poll pinned, send the same !next again. If it keeps failing, Monday's poll will cover it.")
             return
-        if is_new:
-            await self.channels["bot-info"].send("The poll is up on Telegram. Go vote")
+
+        # The job on GitHub that collects votes also adds the poll to the sheet if it's missing
+        sheet_error = sheet_error or runner.log_error
+        if sheet_error:
+            await self.channels["bot-info"].send(
+                f"The poll is up on Telegram, but Google Sheets didn't save it: {describe(sheet_error)}. You don't "
+                "need to do anything, it gets added within about 6 hours. If it's still not in Weekly Polls tomorrow, "
+                "tell Aaron.")
+        elif is_new:
+            await self.channels["bot-info"].send("The poll is up on Telegram")
         else:
-            await self.channels["bot-info"].send("The poll for that is already up on Telegram")
-        if runner.log_failed:
-            await self.channels["bot-info"].send("I couldn't add the poll to the sheet though")
+            await self.channels["bot-info"].send("The poll is already up on Telegram")
 
 
     @commands.command(name="next",
