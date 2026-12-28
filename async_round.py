@@ -197,6 +197,16 @@ class AsyncRound:
     def append(self, tab, row):
         self.sheet.values_append(tab, params={"valueInputOption": "USER_ENTERED"}, body={"values": [row]})
 
+    def get_details(self, current):
+        """The lines under the title in the notes Doc."""
+        started = datetime.strptime(current[STARTED], DATE)
+        return "\n".join([
+            f"Type: {current[TYPE].capitalize()}",
+            f"Chosen by: {current[CHOOSER]}",
+            f"Started: {started.day} {started:%B %Y}",
+            f"Published: {self.now.day} {self.now:%B %Y}",
+        ])
+
     async def publish(self):
         """Every step here can safely run again, in case the last run stopped halfway."""
         current = self.current()
@@ -214,7 +224,7 @@ class AsyncRound:
             return
 
         self.save(status=PUBLISHING)
-        link = self.doc.add_section(title, f"{self.today()}. {chooser}'s pick.", scored)
+        link = self.doc.add_section(title, self.get_details(current), scored)
         for answer in scored:
             self.add_score(title, answer)
         if not next_title.is_discussed(self.sheet, title):
