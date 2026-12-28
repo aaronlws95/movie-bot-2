@@ -11,6 +11,9 @@ from dotenv import load_dotenv
 from oauth2client.service_account import ServiceAccountCredentials
 
 import next_title
+from poll_log import PollLog
+from run_telegram_poll import PollRunner
+from telegram_api import TelegramApi
 
 
 # Environment
@@ -18,6 +21,7 @@ load_dotenv()
 CREDENTIALS = os.getenv('GOOGLE_CREDENTIALS')
 SHEET_ID = os.getenv('GOOGLESHEET_ID')
 GUILD = os.getenv("DISCORD_GUILD")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
 # The current discussion is kept here, so a restart doesn't lose its title or anyone's score
 STATE_FILE = "data/scoring_state.json"
@@ -309,6 +313,24 @@ class Shelton(commands.Cog):
         await self.initialize_scoring(args, "final")
 
 
+    async def post_poll(self, title):
+        """Asks about the next title on Telegram straight away. The poll on Monday is the backup."""
+        try:
+            runner = PollRunner(TelegramApi(TELEGRAM_TOKEN), PollLog.open(self.sheet))
+            is_new = await runner.send_poll(title)
+        except Exception as e:
+            print(f"Could not post the poll: {e!r}")
+            await self.channels["bot-info"].send(
+                "Something went wrong with the Telegram poll. Use !next again, or wait for the one on Monday")
+            return
+        if is_new:
+            await self.channels["bot-info"].send("The poll is up on Telegram. Go vote")
+        else:
+            await self.channels["bot-info"].send("The poll for that is already up on Telegram")
+        if runner.log_failed:
+            await self.channels["bot-info"].send("I couldn't add the poll to the sheet though")
+
+
     @commands.command(name="next",
                       brief="Register the next discussion",
                       description="Register the next discussion",
@@ -331,6 +353,7 @@ class Shelton(commands.Cog):
             return
 
         await self.channels["bot-info"].send(f"Yooo, we {media_type}ing {title} next")
+        await self.post_poll(title)
         if self.mode:
             await self.channels["bot-info"].send(f"Still on {self.current_title} until the final scores are in")
 

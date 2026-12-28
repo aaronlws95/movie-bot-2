@@ -37,6 +37,9 @@ PUBLISHED = "Published"
 CANCELLED = "Cancelled"
 
 MEMBERS_TAB = "Members"
+
+# Sent when a round starts. {verb}, {title} and {link} get filled in, like "watch", "Dune" and the form
+START_MESSAGE = "We all busy AF, so {verb} {title} and fill in the async form: {link}"
 DATE = "%d/%m/%Y"
 
 # score is None if they skipped
@@ -184,8 +187,11 @@ class AsyncRound:
         row = [title, upcoming[1], upcoming[2], self.today(), OPEN, "", str(earlier)]
         self.tab.append_row(row)
         self.rounds.append(row)
-        await self.say(f"We can't get it together, so {title} is going async. "
-                       f"Send in your notes and score whenever you're ready: {self.form_url}")
+        # The type from !next is already a verb, apart from "listen", which needs a "to"
+        verb = upcoming[1].strip().lower() or "discuss"
+        if verb == "listen":
+            verb = "listen to"
+        await self.say(START_MESSAGE.format(verb=verb, title=title, link=self.form_url))
 
     def add_score(self, title, answer):
         """The one async score is a final score, so the initial score stays blank."""
@@ -248,7 +254,7 @@ async def main(action):
         sys.exit(0 if action == "check" else 1)
 
     sheet = open_sheet()
-    form_answers = sheet.client.open_by_key(os.environ["ASYNC_ANSWERS_ID"]).get_worksheet(0)
+    form_answers = open_sheet(os.environ["ASYNC_ANSWERS_ID"]).get_worksheet(0)
     async with Bot(token=os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
         async def say(text):
             await bot.send_message(chat_id=os.environ["MOVIE_TELEGRAM_ID"], text=text)

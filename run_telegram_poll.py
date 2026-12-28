@@ -1,9 +1,7 @@
-from telegram import Bot
 from dotenv import load_dotenv
 import os
 import sys
-from datetime import datetime, timedelta
-import pytz
+from datetime import datetime, timedelta, timezone
 import asyncio
 import argparse
 
@@ -15,14 +13,11 @@ load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("MOVIE_TELEGRAM_ID")
 
-TIMEZONE = pytz.timezone("Asia/Singapore")
+TIMEZONE = timezone(timedelta(hours=8))  # Singapore
 
 # How many of us there are, and how many we need for a call
 GROUP_SIZE = 4
 QUORUM = 3
-
-# A poll goes out every Monday, so anything older than this is from a previous week
-MAX_POLL_AGE = timedelta(days=6)
 
 # "Try again next week sucka" must stay last. The order matches the columns in poll_log.py
 OPTIONS = [
@@ -32,18 +27,30 @@ OPTIONS = [
 ]
 
 
-def get_weekend(now):
-    """The Saturday and Sunday of the week that `now` falls in."""
-    saturday = now + timedelta(days=(5 - now.weekday()) % 7)
-    return saturday, saturday + timedelta(days=1)
+def this_saturday(now):
+    """The Saturday of the week that `now` falls in. Weeks start on Monday."""
+    return now.astimezone(TIMEZONE).date() + timedelta(days=5 - now.astimezone(TIMEZONE).weekday())
 
 
-def get_question(saturday, sunday, title=None):
+def get_saturday(sent):
+    """The Saturday that a poll sent at this time asks about.
+
+    From Thursday it's the weekend after, so there is time to vote.
+    """
+    saturday = this_saturday(sent)
+    if sent.astimezone(TIMEZONE).weekday() >= 3:
+        saturday += timedelta(days=7)
+    return saturday
+
+
+def get_question(saturday, title=None):
+    sunday = saturday + timedelta(days=1)
     dates = f"{saturday.strftime('%b %d')}-{sunday.strftime('%d')} (GMT+8)"
     if not title:
         return f"Next weekend? {dates}"
     # Telegram allows 300 characters
-    return f"{title[:200]} next weekend? {dates}"
+    title = " ".join(title.split())[:200]
+    return f"{title} next weekend? {dates}"
 
 
 def get_next_title(sheet):
@@ -72,15 +79,18 @@ class PollRunner:
             self.log_failed = True
             return None
 
-    async def get_poll_message(self, max_age=MAX_POLL_AGE):
-        """Returns this week's pinned poll, unpinning older ones that were left behind."""
+    async def get_poll_message(self, clear=False):
+        """Returns the current pinned poll, unpinning older ones that were left behind.
+
+        With clear, it unpins the current one as well.
+        """
         me = await self.bot.get_me()
         previous_id = None
         while True:
             message = (await self.bot.get_chat(CHAT_ID)).pinned_message
             if not message or not message.poll or not message.from_user or message.from_user.id != me.id:
                 return None
-            if self.now - message.date <= max_age:
+            if not clear and get_saturday(message.date) >= this_saturday(self.now):
                 return message
             if message.message_id == previous_id:
                 raise RuntimeError("Could not unpin an old poll")
@@ -91,18 +101,33 @@ class PollRunner:
         await self.bot.unpin_chat_message(chat_id=CHAT_ID, message_id=message.message_id)
 
     def log_poll(self, message):
-        saturday, _ = get_weekend(message.date.astimezone(TIMEZONE))
+        saturday = get_saturday(message.date)
         if self.log:
             self.write_log(self.log.ensure_poll, message.poll.id, saturday.strftime("%d/%m/%Y"))
 
-    async def send_poll(self, title=None):
-        # Clear out every earlier poll, so an undecided one can't come back later
-        await self.get_poll_message(max_age=timedelta(0))
+    async def send_poll(self, title=None, is_backup=False):
+        """Returns False if there was no need for a new poll.
 
-        saturday, sunday = get_weekend(self.now)
+        is_backup is for Mondays, when !next may have already taken care of this weekend.
+        """
+        saturday = get_saturday(self.now)
+        question = get_question(saturday, title)
+        current = await self.get_poll_message()
+        if current and get_saturday(current.date) == saturday:
+            # Without the Sheet we don't know the title, so leave whatever is there
+            if current.poll.question == question or (is_backup and self.log is None):
+                print("This poll is already out.")
+                self.log_poll(current)
+                return False
+        if is_backup and self.log and self.log.has_call(saturday.strftime("%d/%m/%Y")):
+            print("We already have a call for this weekend.")
+            return False
+
+        # Clear out every earlier poll, so an undecided one can't come back later
+        await self.get_poll_message(clear=True)
         message = await self.bot.send_poll(
             chat_id=CHAT_ID,
-            question=get_question(saturday, sunday, title),
+            question=question,
             options=OPTIONS,
             is_anonymous=False,
             allows_multiple_answers=True
@@ -111,6 +136,7 @@ class PollRunner:
         await self.bot.pin_chat_message(chat_id=CHAT_ID, message_id=message.message_id)
         self.log_poll(message)
         print(f"Poll sent and pinned: {message.message_id}")
+        return True
 
     async def collect_votes(self):
         """Saves who voted for what. Telegram only keeps this for 24 hours."""
@@ -159,6 +185,8 @@ class PollRunner:
         if winners:
             slots = " or ".join(winners)
             await self.finish(message, f"We on baby. {slots}.", f"Call: {slots}")
+        elif get_saturday(message.date) > this_saturday(self.now):
+            print("This poll is for the weekend after, so there is still time.")
         elif poll.total_voter_count >= GROUP_SIZE:
             await self.finish(message, "Everybody voted, but not enough of us agreed. Tough luck suckas.", FAILED)
         elif self.now.weekday() >= 4:  # Friday: last check of the week
@@ -171,6 +199,9 @@ class PollRunner:
 
 
 async def main(args):
+    # The Discord bot uses this file too, but doesn't have this library
+    from telegram import Bot
+
     log, title, log_failed = None, None, False
     try:
         sheet = open_sheet()
@@ -180,12 +211,12 @@ async def main(args):
                 title = get_next_title(sheet)
     except Exception as e:
         print(f"Could not open the Sheet: {e!r}")
-        log_failed = True
+        log, log_failed = None, True
 
     async with Bot(token=TOKEN) as bot:
         runner = PollRunner(bot, log)
         if args.send_poll:
-            await runner.send_poll(title)
+            await runner.send_poll(title, is_backup=True)
         elif args.collect_votes:
             await runner.collect_votes()
         elif args.check_poll:

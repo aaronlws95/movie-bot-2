@@ -16,10 +16,10 @@ FAILED = "Failed"
 NO_RESULT = "No result"
 
 
-def open_sheet():
-    """Returns None if the Google settings are missing, so the poll can run without the Sheet."""
+def open_sheet(sheet_id=None):
+    """Opens the main Sheet, unless given another one. Returns None if the Google settings are missing, so the poll can run without the Sheet."""
     credentials = os.getenv("GOOGLE_CREDENTIALS_JSON")
-    sheet_id = os.getenv("GOOGLESHEET_ID")
+    sheet_id = sheet_id or os.getenv("GOOGLESHEET_ID")
     if not credentials or not sheet_id:
         return None
     return gspread.service_account_from_dict(json.loads(credentials)).open_by_key(sheet_id)
@@ -31,8 +31,8 @@ class PollLog:
         self.rows = worksheet.get_all_values()
         # gspread returns [[]] for an empty tab
         if not self.rows or not any(self.rows[0]):
-            worksheet.update(values=[HEADER], range_name=f"A1:{LAST_COLUMN}1")
             self.rows = [HEADER]
+            self._save(0)
 
     @classmethod
     def open(cls, sheet):
@@ -49,8 +49,8 @@ class PollLog:
         return None
 
     def _save(self, i):
-        # Sheet rows count from 1
-        self.worksheet.update(values=[self.rows[i]], range_name=f"A{i + 1}:{LAST_COLUMN}{i + 1}")
+        # Sheet rows count from 1. The two bots have different versions of gspread, and this works in both
+        self.worksheet.batch_update([{"range": f"A{i + 1}:{LAST_COLUMN}{i + 1}", "values": [self.rows[i]]}])
 
     def ensure_poll(self, poll_id, weekend):
         """Adds a row for this poll if there isn't one, and closes any older row left open."""
@@ -81,6 +81,10 @@ class PollLog:
             changed.add(i)
         for i in sorted(changed):
             self._save(i)
+
+    def has_call(self, weekend):
+        return any(row[WEEKEND] == weekend and row[RESULT].startswith("Call") and row[POLL_ID]
+                   for row in self.rows[1:])
 
     def failed_streak(self):
         """Failed weeks since the last call or async round. Weeks with no result are ignored."""
